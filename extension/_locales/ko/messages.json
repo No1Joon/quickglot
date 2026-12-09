@@ -9,7 +9,7 @@
   "popupOnDevice": { "message": "번역은 기기 안에서만 동작합니다." },
   "popupLanguagePacks": { "message": "Apple 기본 번역을 이용합니다. 오프라인에서도 동작합니다." },
   "popupSettingsFailed": { "message": "설정을 읽지 못했습니다." },
-  "popupSaveFailed": { "message": "번역 대상 언어를 저장하지 못했어요." },
+  "popupSaveFailed": { "message": "번역 대상 언어를 저장하지 못했습니다." },
   "popupLanguageGone": { "message": "$CODE$ 는 더 이상 사용할 수 없어 자동으로 되돌립니다.", "placeholders": { "code": { "content": "$1" } } },
 
   "errorNotInstalled": { "message": "이 언어쌍이 아직 다운로드되지 않았습니다." },
