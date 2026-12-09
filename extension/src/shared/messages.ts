@@ -1,30 +1,14 @@
-/** Wire protocol shared by content script, background, and the native Swift handler. */
+/** Keep in sync with SafariWebExtensionHandler.swift. */
 
-export interface SettingsRequest {
-  type: 'settings'
-}
+export type SettingsRequest =
+  | { type: 'settings' }
+  | { type: 'target' }
+  | { type: 'setTarget'; target: string }
 
-/** The pinned target alone, without the language list `settings` enumerates. */
-export interface TargetRequest {
-  type: 'target'
-}
-
-export interface SetTargetRequest {
-  type: 'setTarget'
-  /** BCP-47 tag, or empty string for automatic. */
-  target: string
-}
-
-/** Sent from the popup to the background when the pinned target changes. */
-export interface TargetChangedMessage {
-  type: 'targetChanged'
-  target: string
-}
+export type TargetChangedMessage = { type: 'targetChanged' }
 
 export interface Language {
-  /** BCP-47 language code, e.g. "ko". */
   code: string
-  /** Localised display name for the user's own locale. */
   name: string
 }
 
@@ -35,13 +19,7 @@ export type SettingsResponse =
 
 export interface TranslateRequest {
   type: 'translate'
-  /** Raw selected text, already trimmed and length-capped by the content script. */
   text: string
-  /**
-   * BCP-47 tag. Omitted in practice: the native side reads the pinned target
-   * from the shared setting and falls back to the user's preferred languages.
-   */
-  target?: string
 }
 
 export type TranslateFailure =
@@ -51,7 +29,6 @@ export type TranslateFailure =
   | 'unsupported'
   /** Source language could not be identified from the selection. */
   | 'undetectable'
-  /** The selection is already in the user's language and English is unavailable as a fallback. */
   | 'sameLanguage'
   | 'unknown'
 
@@ -66,4 +43,4 @@ export type TranslateResponse =
     }
   | { ok: false; error: TranslateFailure; message: string; source?: string }
 
-export const MAX_SELECTION_LENGTH = 5000
+export const MAX_CACHED_TEXT_LENGTH = 5000

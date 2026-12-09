@@ -16,7 +16,7 @@ export const RTL_LANGUAGES = new Set(['ar', 'he', 'fa', 'ur'])
  * are. Letters are counted across scripts, so "한국" passes like "hi".
  */
 export function isTranslatable(text: string): boolean {
-  return (text.match(/\p{L}/gu)?.length ?? 0) >= 2
+  return /\p{L}[^\p{L}]*\p{L}/u.test(text)
 }
 
 export interface Rect {

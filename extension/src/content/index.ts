@@ -1,5 +1,5 @@
 import { isTranslatable } from '../shared/logic'
-import { MAX_SELECTION_LENGTH, type TranslateResponse } from '../shared/messages'
+import type { TranslateRequest, TranslateResponse } from '../shared/messages'
 import { dismiss, isOwnElement, show, type Anchor } from './ui'
 
 declare global {
@@ -8,12 +8,7 @@ declare global {
   }
 }
 
-/**
- * Updating the extension while a tab is open injects the new content script
- * without tearing down the one already running, and both then answer the same
- * selection — two chips, one per build. Content scripts of an extension share
- * one isolated world per frame, so a flag on window is enough to stand down.
- */
+// Safari can reinject the script into the same isolated world after an update.
 const alreadyRunning = window.__quickglotInjected === true
 window.__quickglotInjected = true
 
@@ -26,11 +21,7 @@ const IS_TOUCH = window.matchMedia('(pointer: coarse)').matches
 
 const SELECTION_DEBOUNCE_MS = 300
 
-/**
- * How long a translation may take before the loading panel is worth showing.
- * A same-language no-op answers in well under a millisecond and a cached hit is
- * instant, so painting the panel immediately only produces a flash.
- */
+// Fast replies should not flash the loading panel.
 const LOADING_DELAY_MS = 200
 const TRANSLATION_TIMEOUT_MS = 30_000
 
@@ -60,8 +51,6 @@ function readSelection(): Selected | null {
   const selection = document.getSelection()
   if (!selection || selection.isCollapsed || selection.rangeCount === 0) return null
 
-  const text = selection.toString().trim()
-  if (!isTranslatable(text)) return null
   const range = selection.getRangeAt(0)
   if (isEditable(range.startContainer) || isEditable(range.endContainer)) return null
   // A drag can begin and end outside an editor while still covering its text.
@@ -72,12 +61,13 @@ function readSelection(): Selected | null {
       if (isEditable(element) && range.intersectsNode(element)) return null
     }
   }
+  const text = selection.toString().trim()
+  if (!isTranslatable(text)) return null
   const rect = range.getBoundingClientRect()
-  // Collapsed or off-screen rects give us nothing to anchor to.
   if (rect.width === 0 && rect.height === 0) return null
 
   return {
-    text: text.slice(0, MAX_SELECTION_LENGTH),
+    text,
     startContainer: range.startContainer,
     startOffset: range.startOffset,
     endContainer: range.endContainer,
@@ -136,11 +126,13 @@ async function translate(selected: Selected): Promise<void> {
     }), TRANSLATION_TIMEOUT_MS)
     cancelTranslation = cancel
     // Promise chaining also handles a synchronous bridge error.
-    Promise.resolve().then(() => browser.runtime.sendMessage({
+    const request: TranslateRequest = {
       type: 'translate', text: selected.text,
-    })).then(response => finish(response as TranslateResponse), () => finish({
-      ok: false, error: 'unknown', message: browser.i18n.getMessage('errorGeneric'),
-    }))
+    }
+    Promise.resolve().then(() => browser.runtime.sendMessage(request))
+      .then(response => finish(response as TranslateResponse), () => finish({
+        ok: false, error: 'unknown', message: browser.i18n.getMessage('errorGeneric'),
+      }))
   })
 
   console.debug(`[QuickGlot] translation round trip ${Math.round(performance.now() - started)}ms`)
