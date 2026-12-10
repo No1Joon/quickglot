@@ -1,4 +1,4 @@
-import type { SettingsResponse } from '../shared/messages'
+import type { SettingsRequest, SettingsResponse, TargetChangedMessage } from '../shared/messages'
 
 const NATIVE_APP = 'application.id'
 
@@ -10,72 +10,79 @@ const packs = document.getElementById('packs') as HTMLParagraphElement
 
 const t = (key: string, ...args: string[]) => browser.i18n.getMessage(key, args)
 
-const AUTO_HINT = t('popupAutoHint')
-const PINNED_HINT = t('popupPinnedHint')
-
-function fail(message: string): void {
-  hint.textContent = message
-  hint.classList.add('error')
+function showHint(key: string, error = false, ...args: string[]): void {
+  hint.textContent = t(key, ...args)
+  hint.classList.toggle('error', error)
 }
 
-// The markup ships empty so no English flashes before the localised text lands.
 label.textContent = t('popupTranslateInto')
 const automaticOption = select.options[0]
 if (automaticOption) automaticOption.textContent = t('popupAutomatic')
-hint.textContent = AUTO_HINT
-// The sheet's standing context — true whatever the setting is, so it is written
-// once here and never touched again.
+showHint('popupAutoHint')
 onDevice.textContent = t('popupOnDevice')
 packs.textContent = t('popupLanguagePacks')
 
-async function load(): Promise<void> {
-  // The setting lives in the app group, shared with the QuickGlot app, so it is
-  // read through the native handler rather than from extension storage.
-  const res = (await browser.runtime.sendNativeMessage(NATIVE_APP, {
-    type: 'settings',
-  })) as SettingsResponse | undefined
+let savedTarget = ''
 
-  if (!res || !res.ok) {
-    fail(res?.message ?? t('popupSettingsFailed'))
+async function settings(request: SettingsRequest): Promise<SettingsResponse | undefined> {
+  try {
+    return await browser.runtime.sendNativeMessage(NATIVE_APP, request) as SettingsResponse | undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function save(target: string): Promise<boolean> {
+  const response = await settings({ type: 'setTarget', target })
+  if (response?.ok === true && typeof response.target === 'string') {
+    savedTarget = response.target
+    if (savedTarget === target) {
+      const message: TargetChangedMessage = { type: 'targetChanged' }
+      void browser.runtime.sendMessage(message).catch(() => {})
+      return true
+    }
+  } else {
+    const current = await settings({ type: 'target' })
+    if (current?.ok === true && typeof current.target === 'string') savedTarget = current.target
+  }
+  return false
+}
+
+async function load(): Promise<void> {
+  const response = await settings({ type: 'settings' })
+  if (response?.ok !== true || typeof response.target !== 'string' || !Array.isArray(response.languages)) {
+    showHint('popupSettingsFailed', true)
     return
   }
 
-  for (const language of res.languages) {
+  for (const language of response.languages) {
     const option = document.createElement('option')
     option.value = language.code
     option.textContent = language.name
     select.append(option)
   }
 
-  select.value = res.target
-  // A stored language the system no longer supports would silently fall back to
-  // Automatic; make that visible rather than pretending the setting still holds.
-  // The warning has to be the last word here — writing the ordinary hint
-  // afterwards would erase it and leave the error styling on a normal message.
-  if (res.target && select.value !== res.target) {
-    fail(t('popupLanguageGone', res.target))
-    await save('')
+  savedTarget = response.target
+  select.value = savedTarget
+  if (savedTarget && select.value !== savedTarget) {
+    const missingTarget = savedTarget
+    const cleared = await save('')
+    select.value = savedTarget
+    if (cleared) showHint('popupLanguageGone', true, missingTarget)
+    else showHint('popupSaveFailed', true)
   } else {
-    hint.textContent = select.value ? PINNED_HINT : AUTO_HINT
+    showHint(savedTarget ? 'popupPinnedHint' : 'popupAutoHint')
   }
   select.disabled = false
 }
 
-async function save(target: string): Promise<void> {
-  await browser.runtime.sendNativeMessage(NATIVE_APP, { type: 'setTarget', target })
-  // The background caches the target for its request cache key, so it has to be
-  // told rather than left to notice.
-  try {
-    await browser.runtime.sendMessage({ type: 'targetChanged', target })
-  } catch {
-    // The background may be asleep; it re-reads the setting when it wakes.
-  }
-}
-
-select.addEventListener('change', () => {
-  void save(select.value)
-  hint.classList.remove('error')
-  hint.textContent = select.value ? PINNED_HINT : AUTO_HINT
+select.addEventListener('change', async () => {
+  select.disabled = true
+  const saved = await save(select.value)
+  select.value = savedTarget
+  if (saved) showHint(savedTarget ? 'popupPinnedHint' : 'popupAutoHint')
+  else showHint('popupSaveFailed', true)
+  select.disabled = false
 })
 
 void load()

@@ -459,3 +459,12 @@ test('Escape, blur and mouse interaction cancel pending Mac keyboard translation
     assert.equal(h.requests(), 0, action)
   }
 })
+
+test('a long selection reaches the background without losing text or splitting a character', async () => {
+  const h = await harness(false, false)
+  const text = 'a'.repeat(4999) + '👩‍💻. Last sentence.'
+  h.setText(text)
+  h.emit('mouseup')
+  await h.advance(0)
+  assert.deepEqual(h.requestedTexts, [text])
+})

@@ -1,114 +1,78 @@
 import {
-  MAX_SELECTION_LENGTH,
+  MAX_CACHED_TEXT_LENGTH,
+  type SettingsRequest,
   type SettingsResponse,
+  type TargetChangedMessage,
   type TranslateRequest,
   type TranslateResponse,
 } from '../shared/messages'
 
-/** Safari ignores this identifier and routes to the containing app's extension handler. */
 const NATIVE_APP = 'application.id'
-
 const CACHE_LIMIT = 200
+const cache = new Map<string, Extract<TranslateResponse, { ok: true }>>()
 
-/**
- * Keyed by text alone. The pinned target the answer was produced under rides
- * along in the entry, and a hit is only served after the native side confirms
- * that setting is still current — see `translate` for why that check cannot
- * happen up front.
- */
-interface Entry {
-  pinned: string
-  res: Extract<TranslateResponse, { ok: true }>
-}
-const cache = new Map<string, Entry>()
-
-function remember(text: string, res: TranslateResponse): void {
-  // Only successes are worth keeping — a `notInstalled` answer goes stale the
-  // moment the user downloads the language pack in the container app.
-  if (!res.ok) return
+function remember(text: string, response: TranslateResponse): void {
+  // Automatic results depend on installed packs as well as the shared setting.
+  if (!response.ok || !response.pinned || text.length > MAX_CACHED_TEXT_LENGTH) return
+  cache.delete(text)
   if (cache.size >= CACHE_LIMIT) {
     const oldest = cache.keys().next().value
     if (oldest !== undefined) cache.delete(oldest)
   }
-  cache.set(text, { pinned: res.pinned, res })
+  cache.set(text, response)
 }
 
-/**
- * The pinned target as the native side sees it right now. The popup announces
- * its own changes, but the app writes the same setting from its "To" row and
- * has no way to tell this worker, so a remembered value could serve a cached
- * translation into a language the user has since moved away from.
- */
 async function currentPinned(): Promise<string | undefined> {
   try {
-    const res = (await browser.runtime.sendNativeMessage(NATIVE_APP, {
-      type: 'target',
-    })) as SettingsResponse | undefined
-    return res && res.ok ? res.target : undefined
+    const request: SettingsRequest = { type: 'target' }
+    const response = await browser.runtime.sendNativeMessage(NATIVE_APP, request) as SettingsResponse | undefined
+    return response?.ok ? response.target : undefined
   } catch {
     return undefined
   }
 }
 
-/**
- * One native round trip on the common path. Asking for the pinned target first
- * and then translating doubled the cost on iOS, where each message can mean
- * launching the handler process. So the native side resolves the target itself
- * and reports what it used; only a cache hit pays for the extra question, and
- * that is still cheaper than translating again.
- */
-async function translate(req: TranslateRequest): Promise<TranslateResponse> {
+async function translate(request: TranslateRequest): Promise<TranslateResponse> {
   const started = performance.now()
-  const hit = cache.get(req.text)
+  const hit = cache.get(request.text)
   if (hit) {
     const pinned = await currentPinned()
     console.debug(`[QuickGlot] cached target check ${Math.round(performance.now() - started)}ms`)
-    if (pinned === hit.pinned) return hit.res
-    cache.delete(req.text)
+    if (cache.get(request.text) === hit) {
+      if (pinned === hit.pinned) return hit
+      cache.delete(request.text)
+    }
   }
 
   try {
     const nativeStarted = performance.now()
-    const res = (await browser.runtime.sendNativeMessage(
-      NATIVE_APP,
-      req,
-    )) as TranslateResponse | undefined
-
+    const response = await browser.runtime.sendNativeMessage(NATIVE_APP, request) as TranslateResponse | undefined
     console.debug(`[QuickGlot] native translation ${Math.round(performance.now() - nativeStarted)}ms`)
-
-    if (!res || typeof res !== 'object' || !('ok' in res)) {
+    if (typeof response?.ok !== 'boolean') {
       return { ok: false, error: 'unknown', message: 'Malformed native response' }
     }
-    remember(req.text, res)
-    return res
-  } catch (e) {
+    remember(request.text, response)
+    return response
+  } catch (error) {
     return {
       ok: false,
       error: 'unknown',
-      message: e instanceof Error ? e.message : String(e),
+      message: error instanceof Error ? error.message : String(error),
     }
   }
 }
 
 browser.runtime.onMessage.addListener(
   (message: unknown): Promise<TranslateResponse> | undefined => {
-    const req = message as TranslateRequest | { type: 'targetChanged'; target: string }
-    if (!req) return undefined
+    const request = message as TranslateRequest | TargetChangedMessage | undefined
+    if (request?.type === 'targetChanged') cache.clear()
+    if (request?.type !== 'translate') return undefined
 
-    if (req.type === 'targetChanged') {
-      // Entries keyed to the old target are unreachable now; drop them rather
-      // than let them fill the cache.
-      cache.clear()
-      return undefined
-    }
-
-    if (req.type !== 'translate') return undefined
-
-    const text = typeof req.text === 'string' ? req.text.trim() : ''
+    const text = typeof request.text === 'string' ? request.text.trim() : ''
     if (!text) {
       return Promise.resolve({ ok: false, error: 'undetectable', message: 'Empty selection' })
     }
 
-    return translate({ type: 'translate', text: text.slice(0, MAX_SELECTION_LENGTH) })
+    return translate({ type: 'translate', text })
   },
 )

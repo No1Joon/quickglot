@@ -12,8 +12,7 @@ private let log = Logger(subsystem: "com.quickglot.app", category: "extension")
 
 // MARK: - Wire protocol
 //
-// Mirrors extension/src/shared/messages.ts. Keep the two in sync by hand;
-// there is no codegen and the boundary is untyped JSON either way.
+// Keep in sync with extension/src/shared/messages.ts.
 
 private enum Failure: String {
     case notInstalled
@@ -56,11 +55,7 @@ private enum Payload {
 
 // MARK: - Shared settings
 
-/// The target language lives in the app group so the app and the extension read
-/// one value instead of each keeping its own. Both write it: the popup pins or
-/// clears it, and the app's "To" row pins it. The group identifier is mirrored
-/// into Info.plist by the build, where the team prefix is expanded — hardcoding
-/// it here would put the team id in a public repository.
+/// The container app and extension share this setting through their app group.
 enum SharedSettings {
     static let targetKey = "targetLanguage"
 
@@ -73,28 +68,24 @@ enum SharedSettings {
 
     /// nil means automatic — pick from the user's preferred languages.
     static var target: String? {
-        get {
-            guard let value = defaults?.string(forKey: targetKey), !value.isEmpty else { return nil }
-            return value
+        guard let value = defaults?.string(forKey: targetKey), !value.isEmpty else { return nil }
+        return value
+    }
+
+    static func setTarget(_ target: String) -> Bool {
+        guard let defaults else { return false }
+        if target.isEmpty {
+            defaults.removeObject(forKey: targetKey)
+        } else {
+            defaults.set(target, forKey: targetKey)
         }
-        set {
-            guard let defaults else { return }
-            if let newValue, !newValue.isEmpty {
-                defaults.set(newValue, forKey: targetKey)
-            } else {
-                defaults.removeObject(forKey: targetKey)
-            }
-        }
+        return true
     }
 }
 
 // MARK: - Translation
 
-/// Sessions kept for as long as this process lives. Creating one loads the
-/// model for the pair, which is most of what a request costs; the system's
-/// own Translate keeps its session warm, and this is the closest an extension
-/// gets. iOS retires the handler process freely, so nothing here is relied on
-/// — it only saves the load when the process happens to survive.
+/// Reuses loaded models while the native handler process is alive.
 private actor SessionCache {
     static let shared = SessionCache()
     private var sessions: [String: TranslationSession] = [:]
@@ -116,10 +107,37 @@ private actor SessionCache {
     }
 }
 
-/// Milliseconds since `start`, for the timing lines in the log. The numbers are
-/// the only way to tell which step is slow on a device, so they stay in.
 private func elapsed(since start: ContinuousClock.Instant) -> Int {
     Int((ContinuousClock.now - start) / .milliseconds(1))
+}
+
+private let translationChunkLimit = 5000
+
+private func translationChunks(_ text: String) -> [Substring] {
+    var chunks: [Substring] = []
+    var start = text.startIndex
+    while start < text.endIndex {
+        var end = start
+        var length = 0
+        var lastPeriod: String.Index?
+        var lastWhitespace: String.Index?
+        while end < text.endIndex {
+            let character = text[end]
+            let width = character.utf16.count
+            if end != start && length + width > translationChunkLimit { break }
+
+            end = text.index(after: end)
+            length += width
+            if character == "." { lastPeriod = end }
+            if character.isWhitespace { lastWhitespace = end }
+        }
+
+        // Leave a trailing remainder alone when it already fits in one request.
+        let boundary = end == text.endIndex ? end : lastPeriod ?? lastWhitespace ?? end
+        chunks.append(text[start..<boundary])
+        start = boundary
+    }
+    return chunks
 }
 
 private enum Translator {
@@ -140,14 +158,6 @@ private enum Translator {
         return Locale.Language(identifier: dominant.rawValue)
     }
 
-    /// `Locale.current.language` is a single value and gets this wrong: a Mac set
-    /// to ["en-KR", "ko-KR"] resolves to English, so English text would translate
-    /// to English. The whole preference list is the honest answer — the first
-    /// entry that differs from the source wins, which sends English to Korean
-    /// while still sending Japanese to English.
-    ///
-    /// TargetPicker in ViewController.swift applies the same rule so the app
-    /// offers exactly the pairs the extension will ask for. Keep them in sync.
     static func preferredTargets() -> [Locale.Language] {
         let preferred = Locale.preferredLanguages.map(Locale.Language.init(identifier:))
         return preferred.isEmpty ? [Locale.current.language] : preferred
@@ -174,7 +184,7 @@ private enum Translator {
 
     static func translate(text: String, requestedTarget: String?) async -> Payload {
         let started = ContinuousClock.now
-        guard let source = detect(text) else {
+        guard let source = detect(String(text.prefix(translationChunkLimit))) else {
             return .failure(.undetectable, "Could not identify the language of the selection")
         }
         log.info("detect \(elapsed(since: started), privacy: .public)ms")
@@ -194,13 +204,6 @@ private enum Translator {
         var downloadable: Locale.Language?
 
         for candidate in usable {
-            // Check each candidate in preference order. A cache miss says
-            // nothing about installation, so resolve it before trying the next.
-            if let session = await SessionCache.shared.session(from: source, to: candidate) {
-                log.info("session reused \(elapsed(since: started), privacy: .public)ms")
-                return await run(session, text: text, from: source, to: candidate,
-                                 pinned: requestedTarget, started: started)
-            }
             switch await availability.status(from: source, to: candidate) {
             case .installed:
                 installed = candidate
@@ -229,12 +232,13 @@ private enum Translator {
             )
         }
 
-        let session: TranslationSession
-        do {
-            session = try TranslationSession(installedSource: source, target: target)
-        } catch {
-            return failure(error)
+        if let session = await SessionCache.shared.session(from: source, to: target) {
+            log.info("session reused \(elapsed(since: started), privacy: .public)ms")
+            return await run(session, text: text, from: source, to: target,
+                             pinned: requestedTarget, started: started)
         }
+
+        let session = TranslationSession(installedSource: source, target: target)
         await SessionCache.shared.store(session, from: source, to: target)
         log.info("session created \(elapsed(since: started), privacy: .public)ms")
         return await run(session, text: text, from: source, to: target,
@@ -247,17 +251,31 @@ private enum Translator {
         pinned: String?, started: ContinuousClock.Instant
     ) async -> Payload {
         do {
-            let response = try await session.translate(text)
+            var output = ""
+            var resolvedSource = source
+            var resolvedTarget = target
+            for chunk in translationChunks(text) {
+                guard let start = chunk.firstIndex(where: { !$0.isWhitespace }),
+                      let last = chunk.lastIndex(where: { !$0.isWhitespace }) else {
+                    output += chunk
+                    continue
+                }
+                let end = chunk.index(after: last)
+                let response = try await session.translate(String(chunk[start..<end]))
+                output += chunk[..<start]
+                output += response.targetText
+                output += chunk[end...]
+                resolvedSource = response.sourceLanguage
+                resolvedTarget = response.targetLanguage
+            }
             log.info("translate \(elapsed(since: started), privacy: .public)ms")
             return .success(
-                text: response.targetText,
-                source: label(response.sourceLanguage),
-                target: label(response.targetLanguage),
+                text: output,
+                source: label(resolvedSource),
+                target: label(resolvedTarget),
                 pinned: pinned
             )
         } catch {
-            // Whatever went wrong, a session that failed once is not worth a
-            // second try — the next request builds a fresh one.
             await SessionCache.shared.drop(from: source, to: target)
             return failure(error)
         }
@@ -307,15 +325,15 @@ class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             }
 
         case "target":
-            // The background asks before every translation, so this answers
-            // from the defaults alone — `settings` also enumerates languages.
             Self.complete(context, with: .settings(
                 target: SharedSettings.target, languages: []
             ))
 
         case "setTarget":
-            SharedSettings.target = body["target"] as? String
-            log.debug("setTarget: \(SharedSettings.target ?? "auto", privacy: .public)")
+            guard let target = body["target"] as? String, SharedSettings.setTarget(target) else {
+                Self.complete(context, with: .failure(.unknown, "Could not save target language"))
+                return
+            }
             Self.complete(context, with: .settings(
                 target: SharedSettings.target, languages: []
             ))
@@ -334,9 +352,7 @@ class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                 Self.complete(context, with: .failure(.unknown, "Empty selection"))
                 return
             }
-            // The extension may pin a target per request; otherwise the shared
-            // setting decides, and only then does the preference list.
-            let requestedTarget = (body["target"] as? String) ?? SharedSettings.target
+            let requestedTarget = SharedSettings.target
             log.debug("request: \(text.count, privacy: .public) chars")
 
             Task {

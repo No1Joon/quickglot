@@ -9,6 +9,7 @@
   "popupOnDevice": { "message": "Translation runs only on this device." },
   "popupLanguagePacks": { "message": "It uses Apple’s built-in translation, and works offline." },
   "popupSettingsFailed": { "message": "Could not read the settings." },
+  "popupSaveFailed": { "message": "Could not save the target language." },
   "popupLanguageGone": { "message": "$CODE$ is no longer available — falling back to Automatic.", "placeholders": { "code": { "content": "$1" } } },
 
   "errorNotInstalled": { "message": "This language pair is not downloaded yet." },
