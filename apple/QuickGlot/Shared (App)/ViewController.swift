@@ -7,6 +7,7 @@
 //  lives here. Once a pair is installed, the extension translates offline.
 //
 
+import SafariServices
 import SwiftUI
 import Translation
 import WebKit
@@ -17,7 +18,6 @@ typealias PlatformViewController = UIViewController
 typealias PlatformHostingController = UIHostingController
 #elseif os(macOS)
 import Cocoa
-import SafariServices
 typealias PlatformViewController = NSViewController
 typealias PlatformHostingController = NSHostingController
 #endif
@@ -172,7 +172,298 @@ private let slowAfter: Duration = .seconds(60)
 private let tickInterval: Duration = .seconds(1)
 private let checksPerTick = 2
 
+private struct SafariSetupSection: View {
+    private enum Guide: String, Identifiable {
+        case instructions
+        case settingsUnavailable
+
+        var id: Self { self }
+    }
+
+    @State private var guide: Guide?
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text(L.t("Turn on QuickGlot in Safari", "Safari에서 QuickGlot 켜기"))
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+                .multilineTextAlignment(.center)
+#if os(macOS)
+            if let openSettings {
+                settingsButton(L.t("Open Safari Extension Settings", "Safari 확장 설정 열기"), action: openSettings)
+                    .buttonStyle(.borderedProminent)
+            }
+            guideButton
+#else
+            guideButton.buttonStyle(.borderedProminent)
+            if let openSettings {
+                settingsButton(L.t("Open the Settings App", "설정 앱 열기"), action: openSettings)
+            }
+#endif
+        }
+        .sheet(item: $guide) { guide in
+            SafariSetupGuide(settingsUnavailable: guide == .settingsUnavailable)
+        }
+    }
+
+    private func settingsButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+    }
+
+    private var guideButton: some View {
+        Button {
+            guide = .instructions
+        } label: {
+            Text(L.t("See the Illustrated Guide", "그림으로 설정 방법 보기"))
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+    }
+
+    private var openSettings: (() -> Void)? {
+#if os(macOS)
+        return {
+            Task { @MainActor in
+                do {
+                    try await SFSafariApplication.showPreferencesForExtension(
+                        withIdentifier: extensionBundleIdentifier
+                    )
+                } catch {
+                    guide = .settingsUnavailable
+                }
+            }
+        }
+#else
+        // The 26.2 SDK first exposes the settings API.
+#if compiler(>=6.2.3)
+        if #available(iOS 26.2, *) {
+            return {
+                SFSafariSettings.openExtensionsSettings(forIdentifiers: [extensionBundleIdentifier]) { error in
+                    if error != nil { guide = .settingsUnavailable }
+                }
+            }
+        }
+#endif
+        return nil
+#endif
+    }
+}
+
+private struct SafariSetupGuide: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var index = 0
+    let settingsUnavailable: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button {
+                    if index == 0 { dismiss() } else { index -= 1 }
+                } label: {
+                    Label(L.t("Back", "뒤로"), systemImage: "chevron.left")
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("safari-setup-back")
+                Spacer()
+                Text(L.t("Step \(index + 1) of \(Self.steps.count)", "\(Self.steps.count)단계 중 \(index + 1)단계"))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 8)
+
+            GeometryReader { viewport in
+                ScrollView {
+                    let step = Self.steps[index]
+                    VStack(spacing: 20) {
+                        if settingsUnavailable && index == 0 {
+                            Text(L.t("Follow the guide to open Safari extension settings.",
+                                     "그림을 따라 Safari 확장 프로그램 설정을 열어요."))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Text(step.title)
+                            .font(.title2.bold())
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityAddTraits(.isHeader)
+                        step.illustration
+                        VStack(spacing: 12) {
+                            ForEach(step.instructions, id: \.self) { instruction in
+                                Text(instruction)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .font(.title3)
+                        .lineSpacing(4)
+                    }
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 440)
+                    .padding(24)
+                    .frame(maxWidth: .infinity, minHeight: viewport.size.height)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .id(index)
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            Button {
+                if index == Self.steps.count - 1 { dismiss() } else { index += 1 }
+            } label: {
+                Text(index == Self.steps.count - 1 ? L.t("Done", "완료") : L.t("Next", "다음"))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("safari-setup-next")
+            .frame(maxWidth: 440)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 12)
+            .background(.background)
+        }
+#if os(macOS)
+        .frame(minWidth: 400, idealWidth: 480, minHeight: 420, idealHeight: 520)
+#endif
+    }
+
+    private struct Step {
+        let title: String
+        let instructions: [String]
+        let illustration: Illustration
+    }
+
+    private enum Illustration: View {
+        case screenshot(String)
+        case diagram(location: String, destination: String, icon: String, action: String = "chevron.forward")
+
+        static func localizedScreenshot(_ name: String) -> Self {
+            .screenshot(name + L.t("En", "Ko"))
+        }
+
+        var body: some View {
+            switch self {
+            case let .screenshot(name):
+                Image(name)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: 20))
+                    .accessibilityHidden(true)
+            case let .diagram(location, destination, icon, action):
+                diagramView(location: location, destination: destination, icon: icon, action: action)
+            }
+        }
+
+        private func diagramView(location: String, destination: String, icon: String, action: String) -> some View {
+            VStack(spacing: 20) {
+                Image(systemName: icon)
+                    .font(.system(size: 44, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 84, height: 84)
+                    .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 22))
+                Text(location)
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                HStack(spacing: 12) {
+                    Text(destination)
+                        .fontWeight(.semibold)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Image(systemName: action)
+                        .fontWeight(.semibold)
+                }
+                .padding(14)
+                .foregroundStyle(Color.accentColor)
+                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 24))
+            .accessibilityHidden(true)
+        }
+    }
+
+#if os(macOS)
+    private static let platformSteps: [Step] = [
+        Step(title: L.t("Open Safari Settings", "Safari 설정 열기"),
+             instructions: [L.t("In Safari, choose Safari › Settings in the menu bar.",
+                              "Safari를 열고 메뉴 막대에서 Safari › 설정을 선택해요.")],
+             illustration: .diagram(location: "Safari", destination: L.t("Settings", "설정"), icon: "safari")),
+        Step(title: L.t("Find Extensions", "확장 프로그램 탭 열기"),
+             instructions: [L.t("Choose the Extensions tab in Safari Settings.",
+                              "Safari 설정에서 확장 프로그램 탭을 선택해요.")],
+             illustration: .diagram(location: L.t("Safari Settings", "Safari 설정"), destination: L.t("Extensions", "확장 프로그램"), icon: "puzzlepiece.extension")),
+        Step(title: L.t("Turn on QuickGlot", "QuickGlot 켜기"),
+             instructions: [L.t("Select the checkbox next to QuickGlot.",
+                              "목록에서 QuickGlot 옆의 체크상자를 선택해요.")],
+             illustration: .diagram(location: L.t("Extensions", "확장 프로그램"), destination: "QuickGlot", icon: "puzzlepiece.extension", action: "checkmark.square.fill")),
+        Step(title: L.t("Allow access on a website", "웹사이트 접근 허용하기"),
+             instructions: [
+                 L.t("Open a website in Safari.", "Safari에서 웹사이트를 열어요."),
+                 L.t("Click QuickGlot in the toolbar.", "도구 막대에서 QuickGlot을 눌러요."),
+                 L.t("If Safari asks, allow access to that website.",
+                     "권한 창이 뜨면 해당 웹사이트의 접근을 허용해요."),
+             ],
+             illustration: .diagram(location: "Safari", destination: L.t("Allow on this website", "이 웹사이트에서 허용"), icon: "globe", action: "checkmark")),
+    ]
+#else
+    private static let platformSteps: [Step] = [
+        Step(title: L.t("Find Apps in Settings", "설정에서 앱 열기"),
+             instructions: [L.t("Open the Settings app, scroll down and tap Apps.",
+                              "설정 앱을 열고 아래로 내려 앱을 눌러요.")],
+             illustration: .localizedScreenshot("SafariGuideApps")),
+        Step(title: L.t("Find Safari", "Safari 찾기"),
+             instructions: [L.t("In Apps, search for Safari and tap the result.",
+                              "앱 목록에서 Safari를 검색하고 결과를 눌러요.")],
+             illustration: .localizedScreenshot("SafariGuideSafari")),
+        Step(title: L.t("Open Extensions", "확장 프로그램 열기"),
+             instructions: [L.t("In Safari settings, scroll down and tap Extensions.",
+                              "Safari 설정에서 아래로 내려 확장 프로그램을 눌러요.")],
+             illustration: .localizedScreenshot("SafariGuideExtensions")),
+        Step(title: L.t("Choose QuickGlot", "QuickGlot 선택하기"),
+             instructions: [L.t("Tap QuickGlot in the list of Safari extensions.",
+                              "Safari 확장 프로그램 목록에서 QuickGlot을 눌러요.")],
+             illustration: .localizedScreenshot("SafariGuideQuickGlot")),
+        Step(title: L.t("Turn on the extension", "확장 프로그램 허용 켜기"),
+             instructions: [L.t("Turn on Allow Extension in QuickGlot’s settings.",
+                              "QuickGlot 설정에서 확장 프로그램 허용을 켜요.")],
+             illustration: .localizedScreenshot("SafariGuideAllow")),
+        Step(title: L.t("Allow access on a website", "웹사이트 접근 허용하기"),
+             instructions: [
+                 L.t("Open a website in Safari.", "Safari에서 웹사이트를 열어요."),
+                 L.t("Tap the Page Menu next to the address, then tap QuickGlot.",
+                     "주소 막대 옆에 있는 페이지 메뉴를 열고 QuickGlot을 눌러요."),
+                 L.t("If Safari asks for access, tap Allow for One Day.",
+                     "권한 창이 뜨면 ‘1일 동안 허용’을 눌러요."),
+             ],
+             illustration: .localizedScreenshot("SafariGuideWebsite")),
+    ]
+#endif
+
+    private static let steps = platformSteps + [
+        Step(title: L.t("Translate your first text", "첫 번역하기"),
+             instructions: [
+                 L.t("Download the languages you need in QuickGlot.", "QuickGlot에서 필요한 언어팩을 받아요."),
+                 L.t("Return to Safari and select text to translate.", "Safari로 돌아가 번역할 글을 선택해요."),
+             ],
+             illustration: selectionIllustration),
+    ]
+
+    private static var selectionIllustration: Illustration {
+#if os(macOS)
+        .diagram(location: "Safari", destination: L.t("Select text to translate", "번역할 글 선택"),
+                 icon: "text.viewfinder", action: "text.bubble")
+#else
+        .screenshot("SafariGuideSelection")
+#endif
+    }
+}
+
 struct OnboardingView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     @State private var languages: [Locale.Language] = []
     @State private var source = Locale.Language(identifier: "en")
     @State private var target = Locale.Language(identifier: "ko")
@@ -197,8 +488,8 @@ struct OnboardingView: View {
             ScrollView {
                 VStack(spacing: 36) {
                     hero
+                    SafariSetupSection()
                     languageSection
-                    enableSection
                 }
                 .padding(.horizontal, 32)
                 .padding(.vertical, 40)
@@ -334,71 +625,38 @@ struct OnboardingView: View {
         selection: Binding<Locale.Language>,
         installed: Bool?
     ) -> some View {
-        HStack(spacing: 12) {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(spacing: 12))
+        layout {
             Text(label)
-                .frame(width: 44, alignment: .leading)
+                .frame(width: dynamicTypeSize.isAccessibilitySize ? nil : 44, alignment: .leading)
                 .foregroundStyle(.secondary)
-            Picker("", selection: selection) {
-                ForEach(languages, id: \.self) { Text(name($0)).tag($0) }
-            }
-            .labelsHidden()
-            Spacer(minLength: 8)
-            // Icon only: the row is a picker, and a word next to it reads as a
-            // second control. The label survives for VoiceOver.
-            switch installed {
-            case .some(true):
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-                    .imageScale(.large)
-                    .accessibilityLabel(L.t("On device", "기기에 있음"))
-            case .some(false):
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.tertiary)
-                    .imageScale(.large)
-                    .accessibilityLabel(L.t("Not downloaded", "받지 않음"))
-            case nil:
-                ProgressView().controlSize(.small)
+            HStack(spacing: 8) {
+                Picker(label, selection: selection) {
+                    ForEach(languages, id: \.self) { Text(name($0)).tag($0) }
+                }
+                .labelsHidden()
+                Spacer(minLength: 8)
+                switch installed {
+                case .some(true):
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .imageScale(.large)
+                        .accessibilityLabel(L.t("On device", "기기에 있음"))
+                case .some(false):
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.tertiary)
+                        .imageScale(.large)
+                        .accessibilityLabel(L.t("Not downloaded", "받지 않음"))
+                case nil:
+                    ProgressView().controlSize(.small)
+                }
             }
         }
         .padding(.horizontal, 16)
+        .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 8 : 0)
         .frame(minHeight: 52)
-    }
-
-    @ViewBuilder
-    private var enableSection: some View {
-        VStack(spacing: 12) {
-#if os(macOS)
-            Button {
-                SFSafariApplication.showPreferencesForExtension(
-                    withIdentifier: extensionBundleIdentifier
-                ) { _ in }
-            } label: {
-                Text(L.t("Open Safari Extension Settings", "Safari 확장 프로그램 설정 열기"))
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-#else
-            // iOS has no public URL for the Safari extensions page, so the button
-            // opens Settings and the path below does the rest. Pretending to deep
-            // link would land the user on the wrong screen with no explanation.
-            Button {
-                if let url = URL(string: UIApplication.openSettingsURLString) {
-                    UIApplication.shared.open(url)
-                }
-            } label: {
-                Text(L.t("Open Settings", "설정 열기"))
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            Text(L.t("Settings › Apps › Safari › Extensions › QuickGlot", "설정 › 앱 › Safari › 확장 프로그램 › QuickGlot"))
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-#endif
-        }
     }
 
     @ViewBuilder

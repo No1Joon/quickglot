@@ -4,13 +4,9 @@ import { dismiss, isOwnElement, show, type Anchor } from './ui'
 
 declare global {
   interface Window {
-    __quickglotInjected?: true
+    __quickglotDispose?: () => void
   }
 }
-
-// Safari can reinject the script into the same isolated world after an update.
-const alreadyRunning = window.__quickglotInjected === true
-window.__quickglotInjected = true
 
 /**
  * macOS: releasing the mouse over a selection translates immediately.
@@ -129,7 +125,9 @@ async function translate(selected: Selected): Promise<void> {
     const request: TranslateRequest = {
       type: 'translate', text: selected.text,
     }
-    Promise.resolve().then(() => browser.runtime.sendMessage(request))
+    Promise.resolve().then(() => {
+      if (ticket === sequence) return browser.runtime.sendMessage(request)
+    })
       .then(response => finish(response as TranslateResponse), () => finish({
         ok: false, error: 'unknown', message: browser.i18n.getMessage('errorGeneric'),
       }))
@@ -183,7 +181,9 @@ function close(): void {
   dismiss()
 }
 
-function start(): void {
+function start(signal: AbortSignal): void {
+  const listen = { signal }
+  const capture = { signal, capture: true }
   if (IS_TOUCH) {
     document.addEventListener('selectionchange', () => {
       window.clearTimeout(selectionTimer)
@@ -212,7 +212,7 @@ function start(): void {
         pinnedSelection = settled
         void translate(settled)
       }, SELECTION_DEBOUNCE_MS)
-    })
+    }, listen)
 
     // Track a completed tap without depending on Safari's synthesized click.
     // Scrolling, selection drags, long presses and multi-touch must not dismiss.
@@ -223,12 +223,12 @@ function start(): void {
       tap = event.isPrimary && event.button === 0 && !isOwnElement(event.target)
         ? { id: event.pointerId, x: event.clientX, y: event.clientY, time: event.timeStamp }
         : null
-    }, true)
+    }, capture)
     document.addEventListener('pointermove', (event) => {
       if (tap?.id === event.pointerId && moved(event)) tap = null
-    }, true)
-    document.addEventListener('pointercancel', () => { tap = null }, true)
-    document.addEventListener('scroll', () => { tap = null }, true)
+    }, capture)
+    document.addEventListener('pointercancel', () => { tap = null }, capture)
+    document.addEventListener('scroll', () => { tap = null }, capture)
     document.addEventListener('pointerup', (event) => {
       if (tap?.id !== event.pointerId) return
       const dismissTap = !moved(event) && event.timeStamp - tap.time < 500 &&
@@ -237,7 +237,7 @@ function start(): void {
       if (dismissTap) {
         close()
       }
-    }, true)
+    }, capture)
   } else {
     let keyboardSelectionKey: string | null = null
     const selectionKeys = new Set([
@@ -263,17 +263,18 @@ function start(): void {
         close()
         if (keyboardSelectionKey === null) scheduleKeyboardSelection()
       }
-    })
+    }, listen)
     document.addEventListener('keyup', (event) => {
       if (keyboardSelectionKey !== event.key) return
       keyboardSelectionKey = null
       if (event.defaultPrevented || event.isComposing) return
       scheduleKeyboardSelection()
-    })
+    }, listen)
     document.addEventListener('mouseup', (event) => {
       if (isOwnElement(event.target)) return
       // The selection is not updated until after mouseup dispatches.
-      window.setTimeout(() => {
+      window.clearTimeout(selectionTimer)
+      selectionTimer = window.setTimeout(() => {
         const selected = readSelection()
         if (!selected) {
           close()
@@ -281,21 +282,21 @@ function start(): void {
         }
         void translate(selected)
       }, 0)
-    })
+    }, listen)
 
     document.addEventListener('mousedown', (event) => {
       keyboardSelectionKey = null
       if (!isOwnElement(event.target)) close()
-    })
+    }, listen)
     window.addEventListener('blur', () => {
       keyboardSelectionKey = null
       close()
-    })
+    }, listen)
   }
 
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') close()
-  })
+  }, listen)
 
   // Safari's collapsing toolbar changes height during scrolling. Only a width
   // change invalidates the text layout on touch; desktop keeps its resize rule.
@@ -304,7 +305,15 @@ function start(): void {
     const widthChanged = window.innerWidth !== viewportWidth
     viewportWidth = window.innerWidth
     if (!IS_TOUCH || widthChanged) close()
-  })
+  }, listen)
 }
 
-if (!alreadyRunning) start()
+// A reinjection must release the old listeners, selection and pending reply.
+window.__quickglotDispose?.()
+const events = new AbortController()
+window.__quickglotDispose = () => {
+  events.abort()
+  pinnedSelection = null
+  close()
+}
+start(events.signal)

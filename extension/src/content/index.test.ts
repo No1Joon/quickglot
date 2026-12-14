@@ -26,7 +26,7 @@ const bundled = build({
 })
 
 async function harness(touch = true, initialize = true) {
-  const handlers = new Map<string, Array<(event: object) => void>>()
+  const handlers = new Map<string, Array<{ callback: (event: object) => void; signal?: AbortSignal }>>()
   const timers = new Map<number, { callback: () => void; at: number }>()
   let now = 0
   let respond: () => Promise<TranslateResponse> = async () =>
@@ -51,8 +51,8 @@ async function harness(touch = true, initialize = true) {
   let offset = 0
   let requests = 0
   const requestedTexts: string[] = []
-  const addEventListener = (name: string, callback: (event: object) => void) => {
-    handlers.set(name, [...(handlers.get(name) ?? []), callback])
+  const addEventListener = (name: string, callback: (event: object) => void, options?: AddEventListenerOptions) => {
+    handlers.set(name, [...(handlers.get(name) ?? []), { callback, signal: options?.signal }])
   }
   const window = {
     innerWidth: 390, innerHeight: 800, scrollX: 0, scrollY: 0,
@@ -63,7 +63,7 @@ async function harness(touch = true, initialize = true) {
     clearTimeout: (key: number) => timers.delete(key),
   }
   const context = {
-    window, console: { debug() {} }, performance,
+    window, console: { debug() {} }, performance, AbortController,
     Node: FakeElement, Element: FakeElement, HTMLElement: FakeHTMLElement,
     HTMLInputElement: FakeInput, HTMLTextAreaElement: FakeTextArea,
     Document: FakeDocument, DocumentFragment: FakeDocumentFragment,
@@ -88,11 +88,15 @@ async function harness(touch = true, initialize = true) {
     } }, i18n: { getMessage: (key: string) => key } },
     rendered: null as null | { kind: string; text?: string },
   }
-  runInNewContext((await bundled).outputFiles![0]!.text, context)
-  const emit = (type: string, event = {}) => handlers.get(type)?.forEach(fn => fn({
-    pointerId: 1, isPrimary: true, button: 0, clientX: 10, clientY: 10, timeStamp: 100,
-    ...event,
-  }))
+  const inject = () => runInNewContext(script, context)
+  const script = (await bundled).outputFiles![0]!.text
+  inject()
+  const emit = (type: string, event = {}) => handlers.get(type)?.forEach(({ callback, signal }) => {
+    if (!signal?.aborted) callback({
+      pointerId: 1, isPrimary: true, button: 0, clientX: 10, clientY: 10, timeStamp: 100,
+      ...event,
+    })
+  })
   const advance = async (ms: number) => {
     const until = now + ms
     while (true) {
@@ -115,7 +119,7 @@ async function harness(touch = true, initialize = true) {
     else { emit('mouseup'); await advance(0) }
     assert.equal(context.rendered?.kind, 'result')
   }
-  return { context, emit, settleSelection, advance, requestedTexts,
+  return { context, emit, settleSelection, advance, requestedTexts, inject,
     rendered: () => context.rendered,
     setResponse: (value: typeof respond) => { respond = value },
     setText: (value: string) => { text = value },
@@ -127,6 +131,33 @@ async function harness(touch = true, initialize = true) {
     },
     changeNode: () => { node = {} }, changeOffset: () => { offset += 20 }, requests: () => requests }
 }
+
+test('reinjection on iOS translates the same range through one active listener', async () => {
+  const h = await harness()
+  h.inject()
+  assert.equal(h.rendered(), null)
+  await h.settleSelection()
+  assert.equal(h.rendered()?.kind, 'result')
+  assert.equal(h.requests(), 2)
+})
+
+test('reinjection on Mac drops an old reply and leaves one working listener', async () => {
+  const h = await harness(false, false)
+  let reply!: (response: TranslateResponse) => void
+  h.setResponse(() => new Promise(resolve => { reply = resolve }))
+  h.emit('mouseup')
+  await h.advance(0)
+
+  h.inject()
+  h.setResponse(async () => ({ ok: true, text: 'current', source: 'en', target: 'ko', pinned: '' }))
+  h.emit('mouseup')
+  await h.advance(0)
+  reply({ ok: true, text: 'stale', source: 'en', target: 'ko', pinned: '' })
+  await h.advance(1000)
+
+  assert.equal(h.rendered()?.text, 'current')
+  assert.equal(h.requests(), 2)
+})
 
 test('iOS scroll gesture and toolbar resize preserve the translated result', async () => {
   const h = await harness()
