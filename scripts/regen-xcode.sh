@@ -56,8 +56,9 @@ if [ "$#" -ne 0 ]; then
   exit 2
 fi
 
-SOURCES=(
+PRESERVED_PATHS=(
   "$APP_NAME/Shared (App)/ViewController.swift"
+  "$APP_NAME/Shared (App)/Assets.xcassets/SafariSetupGuide"
   "$APP_NAME/Shared (Extension)/SafariWebExtensionHandler.swift"
   "$APP_NAME/macOS (App)/QuickGlot-macOS.entitlements"
   "$APP_NAME/macOS (Extension)/QuickGlotExtension-macOS.entitlements"
@@ -87,10 +88,10 @@ fi
 STASH="$(mktemp -d)"
 trap 'rm -rf "$STASH"' EXIT
 
-for rel in "${SOURCES[@]}"; do
-  if [ -f "apple/$rel" ]; then
+for rel in "${PRESERVED_PATHS[@]}"; do
+  if [ -e "apple/$rel" ]; then
     mkdir -p "$STASH/$(dirname "$rel")"
-    cp "apple/$rel" "$STASH/$rel"
+    cp -R "apple/$rel" "$STASH/$rel"
   fi
 done
 
@@ -101,15 +102,22 @@ xcrun safari-web-extension-converter dist \
   --bundle-identifier "$BUNDLE_ID" \
   --swift --no-open --no-prompt --force
 
-for rel in "${SOURCES[@]}"; do
-  [ -f "$STASH/$rel" ] && cp "$STASH/$rel" "apple/$rel"
+PROJECT="apple/$APP_NAME/$APP_NAME.xcodeproj"
+if [ -f "$PROJECT/project.xcproj" ]; then
+  xcodebuild -project "$PROJECT" -convert-project pbxproj
+fi
+
+for rel in "${PRESERVED_PATHS[@]}"; do
+  if [ -e "$STASH/$rel" ]; then
+    cp -R "$STASH/$rel" "apple/$rel"
+  fi
 done
 
 # The Xcode template stamps the machine owner's name into every generated
 # source header. The repository is public and the name serves no purpose here.
 /usr/bin/find apple -name '*.swift' -exec sed -i '' '/^\/\/  Created by /d' {} +
 
-PBX="apple/$APP_NAME/$APP_NAME.xcodeproj/project.pbxproj"
+PBX="$PROJECT/project.pbxproj"
 
 # The converter grants the container app outbound network and read-only file
 # access by default. Neither target makes a network request or opens a file, and
@@ -149,7 +157,7 @@ def patch(m):
         f'{indent}PRODUCT_BUNDLE_IDENTIFIER',
         f'{indent}CODE_SIGN_ENTITLEMENTS = "{entitlements_for(bid.group(1), sdk.group(1))}";\n{indent}PRODUCT_BUNDLE_IDENTIFIER', 1)
 
-s = re.sub(r'/\* (?:Debug|Release) \*/ = \{\n\s*isa = XCBuildConfiguration;\n\s*buildSettings = \{.*?\n\s*\};',
+s = re.sub(r'/\* (?:Debug|Release)(?: configuration for [^*]+)? \*/ = \{\n\s*isa = XCBuildConfiguration;\n\s*buildSettings = \{.*?\n\s*\};',
            patch, s, flags=re.S)
 with open(path, 'w') as f:
     f.write(s)
